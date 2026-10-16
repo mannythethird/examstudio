@@ -42,6 +42,25 @@ const NOT_FOR_DEV_MARKER = /^-{5,}\s*NOT FOR DEVELOPMENT\s*-{5,}$/i;
 // followed by generic "Put name of file in BOX here" / "Choice 1" placeholders.
 const TEMPLATE_TRAILER_MARKER = /^to use (?:for a single image|when all answer choices are images):?$/i;
 
+/**
+ * Returns the group number a "Group N" marker paragraph declares, or null
+ * if the block isn't one. Usually the whole paragraph is just "Group N",
+ * but some manuscripts combine it with an explanatory note via a manual
+ * line break, e.g. "Group 10 <br />Please use the intro and graph for
+ * questions 28 and 29." - detected from the raw html since by the time the
+ * paragraph is stripped to plain text that note reads as ordinary trailing
+ * words and no longer looks like a marker.
+ */
+function matchGroupNumber(b: Block): number | null {
+  if (b.type !== 'p') return null;
+  const text = (b as any).text as string;
+  const exact = text.match(/^group\s+(\d+):?$/i);
+  if (exact) return parseInt(exact[1], 10);
+  const html = (b as any).html as string;
+  const withNote = html && html.match(/^group\s+(\d+)\s*(?::|<br\s*\/?>)/i);
+  return withNote ? parseInt(withNote[1], 10) : null;
+}
+
 function normalizeOutputText(s: string): string {
   return s
     .replace(/[‘’]/g, "'")
@@ -445,24 +464,35 @@ function parseQuestion(
   while (i < blocks.length) {
     const b = blocks[i];
 
-    if (b.type === 'p' && /^image$/i.test(b.text)) {
-      // Image-based answer choices: IMAGE marker, then per-choice
-      // [CORRECT]? Filename:/alt= blocks.
+    if (b.type === 'p' && /^(image|art design)$/i.test(b.text)) {
+      // Image-based answer choices: an "IMAGE"/"Art Design" caption, then
+      // per-choice [CORRECT]? Filename:/alt= blocks. Some manuscripts
+      // interleave boilerplate instructions ("Insert the following images
+      // as answer choices", "Put x- next to the correct answer choice")
+      // and a "Choice N" (optionally "x- CORRECT Choice N") label before
+      // each image - skip all of that noise, picking up a CORRECT flag
+      // from either a lone "CORRECT" marker or a label line containing it.
       i++;
       while (i < blocks.length) {
-        // Skip blank paragraphs left over from decorative thumbnail rows
-        // (the flattened table alternates a text-metadata row with a
-        // thumbnail-only row that has no text once its <img> is stripped).
-        while (i < blocks.length && blocks[i].type === 'p' && !(blocks[i] as any).text) i++;
+        let correct = false;
+        while (i < blocks.length) {
+          const nb = blocks[i];
+          if (nb.type !== 'p') break;
+          const t = (nb as any).text as string;
+          if (!t) { i++; continue; }
+          if (/^correct$/i.test(t)) { correct = true; i++; continue; }
+          if (/^insert the following images/i.test(t)) { i++; continue; }
+          if (/^put\s+x-?\s*next to/i.test(t)) { i++; continue; }
+          if (/^(?:x-\s*)?(?:correct\s*)?choice\s*\d+\b/i.test(t)) {
+            if (/\bcorrect\b/i.test(t)) correct = true;
+            i++;
+            continue;
+          }
+          break;
+        }
         const cb = blocks[i];
         if (!cb) break;
         if (cb.type !== 'p') { i++; continue; }
-        let correct = false;
-        if (/^correct$/i.test(cb.text)) {
-          correct = true;
-          i++;
-          while (i < blocks.length && blocks[i].type === 'p' && !(blocks[i] as any).text) i++;
-        }
         const { img, nextIdx } = tryParseImageRef(blocks, i);
         if (!img) break;
         choiceBlocks.push({ type: 'p', text: correct ? `CORRECT::${img}` : img, html: '' });
@@ -597,7 +627,7 @@ export function convertManuscriptHtmlToEducatorTxt(
   let bodyStart = -1;
   for (let i = specTableIdx + 1; i < blocks.length; i++) {
     const b = blocks[i];
-    if (b.type === 'p' && /^group\s+\d+:?$/i.test(b.text)) {
+    if (matchGroupNumber(b) !== null) {
       bodyStart = i;
       break;
     }
@@ -625,8 +655,9 @@ export function convertManuscriptHtmlToEducatorTxt(
   let i = 0;
   while (i < body.length) {
     const b = body[i];
-    if (b.type === 'p' && /^group\s+(\d+):?$/i.test(b.text)) {
-      currentGroup = parseInt(b.text.match(/^group\s+(\d+):?$/i)![1], 10);
+    const gNum = matchGroupNumber(b);
+    if (gNum !== null) {
+      currentGroup = gNum;
       i++;
       continue;
     }
@@ -637,7 +668,8 @@ export function convertManuscriptHtmlToEducatorTxt(
       const start = i;
       while (
         i < body.length &&
-        !(body[i].type === 'p' && (/^question\s+\d+:?$/i.test((body[i] as any).text) || /^group\s+\d+:?$/i.test((body[i] as any).text)))
+        !(body[i].type === 'p' && /^question\s+\d+:?$/i.test((body[i] as any).text)) &&
+        matchGroupNumber(body[i]) === null
       ) {
         i++;
       }
